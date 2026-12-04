@@ -168,8 +168,42 @@ def verify_pilot(out_dir: str | Path, expected_tasks: int = 3) -> list[str]:
         (report the offending task_id/trial/attempt);
       * no record ended with an environment problem: status 'error' or termination_reason 'infra_error'.
     """
-    # TODO(Pre-flight 3 – pilot check): implement the pilot checks listed in the docstring
-    raise NotImplementedError("TODO(Pre-flight 3 – pilot check)")
+    path = Path(out_dir) / "results.jsonl"
+    if not path.is_file():
+        return [f"missing pilot results file: {path}"]
+    records = read_jsonl(path)
+    problems = []
+    task_ids = {r.get("task_id") for r in records}
+    if len(task_ids) != expected_tasks:
+        problems.append(f"expected {expected_tasks} distinct task ids, found {len(task_ids)}")
+    fresh_hash = fresh_db_hash()
+    for index, rec in enumerate(records):
+        label = f"{rec.get('task_id', '<missing>')}/trial {rec.get('trial', '<missing>')}/attempt {rec.get('attempt', '<missing>')}"
+        for field, expected_type in PILOT_REQUIRED.items():
+            value = rec.get(field)
+            valid = isinstance(value, expected_type)
+            if field in {"trial", "attempt"}:
+                valid = isinstance(value, int) and not isinstance(value, bool)
+            elif field == "wall_clock_sec":
+                valid = isinstance(value, (int, float)) and not isinstance(value, bool)
+            if not valid:
+                problems.append(f"record {index} ({label}): missing or invalid {field}")
+        if rec.get("status") not in {"pass", "fail", "error"}:
+            problems.append(f"record {index} ({label}): invalid status {rec.get('status')!r}")
+        for section, keys in (("agent_tokens", ("input", "cached_input", "output")),
+                              ("sim_tokens", ("input", "output"))):
+            tokens = rec.get(section)
+            if not isinstance(tokens, dict):
+                continue
+            for key in keys:
+                value = tokens.get(key)
+                if not isinstance(value, int) or isinstance(value, bool):
+                    problems.append(f"record {index} ({label}): invalid {section}.{key}")
+        if isinstance(rec.get("initial_db_hash"), str) and rec["initial_db_hash"] != fresh_hash:
+            problems.append(f"{label}: initial database was not clean")
+        if rec.get("status") == "error" or rec.get("termination_reason") == "infra_error":
+            problems.append(f"{label}: pilot ended with environment problem")
+    return problems
 
 
 def should_fallback(health_events: list[dict], spent_usd: float, budget_usd: float,
@@ -184,5 +218,27 @@ def should_fallback(health_events: list[dict], spent_usd: float, budget_usd: flo
     Return (decision, reason) where reason is a short English sentence that mentions the longest streak in
     minutes (1 decimal) or the budget figures.
     """
-    # TODO(Pre-flight 4 – fallback rule): decide whether to switch to BFCL multi-turn
-    raise NotImplementedError("TODO(Pre-flight 4 – fallback rule)")
+    from datetime import datetime
+
+    events = sorted(health_events, key=lambda event: datetime.fromisoformat(event["ts"].replace("Z", "+00:00")))
+    longest = 0.0
+    streak = []
+    for event in events:
+        if event["ok"]:
+            if streak:
+                minutes = (datetime.fromisoformat(streak[-1]["ts"].replace("Z", "+00:00"))
+                           - datetime.fromisoformat(streak[0]["ts"].replace("Z", "+00:00"))).total_seconds() / 60
+                longest = max(longest, minutes)
+                streak = []
+        else:
+            streak.append(event)
+    if streak:
+        minutes = (datetime.fromisoformat(streak[-1]["ts"].replace("Z", "+00:00"))
+                   - datetime.fromisoformat(streak[0]["ts"].replace("Z", "+00:00"))).total_seconds() / 60
+        longest = max(longest, minutes)
+    over_budget = spent_usd > budget_usd
+    outage = longest > window_min
+    reasons = [f"longest simulator failure streak was {longest:.1f} min (threshold {window_min:.1f} min)"]
+    if over_budget:
+        reasons.append(f"spend ${spent_usd:.2f} exceeded budget ${budget_usd:.2f}")
+    return outage or over_budget, "; ".join(reasons)
